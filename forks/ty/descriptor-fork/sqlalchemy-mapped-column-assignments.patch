@@ -1,0 +1,379 @@
+diff --git a/crates/ty/docs/configuration.md b/crates/ty/docs/configuration.md
+index cca3ca29e294e96d5c8c603593041b69ccf5e519..d4413cc304574315b87d7a7925178a1818396809 100644
+--- a/crates/ty/docs/configuration.md
++++ b/crates/ty/docs/configuration.md
+@@ -1153,6 +1153,32 @@ Type modeling rules to enable for the project.
+
+ ---
+
++### `sqlalchemy-mapped-column-assignments`
++
++Accept SQLAlchemy mapped column initializers in declarative class bodies.
++
++**Default value**: `false`
++
++**Type**: `bool`
++
++**Example usage**:
++
++=== "pyproject.toml"
++
++    ```toml
++    [tool.ty.plugins]
++    sqlalchemy-mapped-column-assignments = true
++    ```
++
++=== "ty.toml"
++
++    ```toml
++    [plugins]
++    sqlalchemy-mapped-column-assignments = true
++    ```
++
++---
++
+ ## `project-manager`
+
+ ### `project`
+diff --git a/crates/ty/tests/cli/config_option.rs b/crates/ty/tests/cli/config_option.rs
+index 9adad132d507cf2db87d7e7e1f6002078f873d34..9715ce35503b4e76e1e169bd1cb472b299b4b6eb 100644
+--- a/crates/ty/tests/cli/config_option.rs
++++ b/crates/ty/tests/cli/config_option.rs
+@@ -283,3 +283,107 @@ fn dataclass_descriptor_plugin_models_annotation_only_fields() -> anyhow::Result
+
+     Ok(())
+ }
++
++#[test]
++fn sqlalchemy_mapped_column_plugin_only_accepts_declarative_fields() -> anyhow::Result<()> {
++    let case = CliTest::with_files([
++        ("pyproject.toml", "[tool.ty]"),
++        ("sqlalchemy/__init__.pyi", ""),
++        ("sqlalchemy/orm/__init__.pyi", ""),
++        (
++            "sqlalchemy/orm/base.pyi",
++            r"
++            class Mapped[T]:
++                def __get__(self, instance: object, owner: type) -> T: ...
++                def __set__(self, instance: object, value: T) -> None: ...
++            ",
++        ),
++        (
++            "sqlalchemy/orm/properties.pyi",
++            r"
++            from typing import Any
++            from .base import Mapped
++            class MappedColumn[T](Mapped[T]): ...
++            def mapped_column() -> MappedColumn[Any]: ...
++            ",
++        ),
++        ("sqlalchemy/orm/decl_api.pyi", "class DeclarativeBase: ..."),
++        (
++            "test.py",
++            r"
++            from typing import Any, assert_type
++
++            from sqlalchemy.orm.base import Mapped
++            from sqlalchemy.orm.decl_api import DeclarativeBase
++            from sqlalchemy.orm.properties import mapped_column as Column
++
++            class Base(DeclarativeBase): ...
++
++            def untyped_input() -> Any: ...
++
++            class Model(Base):
++                valid_column: Mapped[int] = Column()
++                from_untyped_input: Mapped[int] = untyped_input()
++                bad_initializer: Mapped[int] = 'wrong'
++
++            class Plain:
++                ordinary_field: Mapped[int] = Column()
++
++            def write(model: Model):
++                assert_type(model.valid_column, int)
++                model.valid_column = 'wrong'
++                local_column: Mapped[int] = Column()
++            ",
++        ),
++    ])?;
++
++    let check = || {
++        case.command()
++            .args([
++                "--python-version=3.12",
++                "--output-format=concise",
++                "--error",
++                "unsound-assignment",
++                "--error",
++                "invalid-assignment",
++                "test.py",
++            ])
++            .output()
++    };
++
++    let disabled = check()?;
++    let diagnostics = std::str::from_utf8(&disabled.stdout)?;
++    assert_eq!(disabled.status.code(), Some(1), "{disabled:?}");
++    assert_eq!(
++        diagnostics.matches("error[unsound-assignment]").count(),
++        4,
++        "{diagnostics}"
++    );
++    assert_eq!(
++        diagnostics.matches("error[invalid-assignment]").count(),
++        2,
++        "{diagnostics}"
++    );
++
++    case.write_file(
++        "pyproject.toml",
++        "[tool.ty.plugins]\nsqlalchemy-mapped-column-assignments = true\n",
++    )?;
++
++    let enabled = check()?;
++    let diagnostics = std::str::from_utf8(&enabled.stdout)?;
++    assert_eq!(enabled.status.code(), Some(1), "{enabled:?}");
++    assert_eq!(
++        diagnostics.matches("error[unsound-assignment]").count(),
++        3,
++        "{diagnostics}"
++    );
++    assert_eq!(
++        diagnostics.matches("error[invalid-assignment]").count(),
++        2,
++        "{diagnostics}"
++    );
++    assert_eq!(diagnostics.matches("error[").count(), 5, "{diagnostics}");
++
++    Ok(())
++}
+diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
+index 0ff5361d9ce3e27d2e5ba2a55c36940ffa746a12..53bb602b9fa298d77637a5e6202fa90f7cf3a36f 100644
+--- a/crates/ty_project/src/metadata/options.rs
++++ b/crates/ty_project/src/metadata/options.rs
+@@ -156,6 +156,15 @@ pub struct Options {
+ #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+ #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+ pub struct PluginsOptions {
++    /// Accept SQLAlchemy mapped column initializers in declarative class bodies.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[option(
++        default = "false",
++        value_type = "bool",
++        example = "sqlalchemy-mapped-column-assignments = true"
++    )]
++    sqlalchemy_mapped_column_assignments: Option<bool>,
++
+     /// Type modeling rules to enable for the project.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     #[option(
+@@ -498,6 +507,11 @@ impl Options {
+                 python_version,
+                 python_platform,
+                 search_paths,
++                sqlalchemy_mapped_column_assignments: self
++                    .plugins
++                    .as_ref()
++                    .and_then(|plugins| plugins.sqlalchemy_mapped_column_assignments)
++                    .unwrap_or_default(),
+                 dataclass_descriptor_field_classes: self.plugins.as_ref().map_or_else(
+                     Box::default,
+                     PluginsOptions::dataclass_descriptor_field_classes,
+diff --git a/crates/ty_python_core/src/db.rs b/crates/ty_python_core/src/db.rs
+index 8e42aafa25e55bb127613bcf3a8c7182cddb3937..e8a052152d2d57f3a41afccbb5864fea1162b716 100644
+--- a/crates/ty_python_core/src/db.rs
++++ b/crates/ty_python_core/src/db.rs
+@@ -168,6 +168,7 @@ pub(crate) mod tests {
+
+             let program_settings = ProgramSettings {
+                 python_environment: Ok(None),
++                sqlalchemy_mapped_column_assignments: false,
+                 dataclass_descriptor_field_classes: Box::default(),
+                 python_version: PythonVersionWithSource {
+                     version: self.python_version,
+diff --git a/crates/ty_python_core/src/program.rs b/crates/ty_python_core/src/program.rs
+index ca9d39ef5262cba372c22ea7ecb39bb3d39ba662..c185dce7bb1172c8d4772a75c067a4cd5884dcea 100644
+--- a/crates/ty_python_core/src/program.rs
++++ b/crates/ty_python_core/src/program.rs
+@@ -22,6 +22,8 @@ pub struct Program<'db> {
+     #[returns(copy)]
+     pub resolver_environment: ResolverEnvironment<'db>,
+
++    pub sqlalchemy_mapped_column_assignments: bool,
++
+     #[returns(ref)]
+     pub dataclass_descriptor_field_classes: Box<[String]>,
+ }
+@@ -36,6 +38,7 @@ impl<'db> Program<'db> {
+             python_platform,
+             search_paths,
+             python_environment: _,
++            sqlalchemy_mapped_column_assignments,
+             dataclass_descriptor_field_classes,
+         } = settings;
+
+@@ -45,6 +48,7 @@ impl<'db> Program<'db> {
+             db,
+             python_platform,
+             resolver_environment,
++            sqlalchemy_mapped_column_assignments,
+             dataclass_descriptor_field_classes,
+         )
+     }
+@@ -71,6 +75,7 @@ pub struct ProgramSettings {
+     pub python_version: PythonVersionWithSource,
+     pub python_platform: PythonPlatform,
+     pub search_paths: SearchPaths,
++    pub sqlalchemy_mapped_column_assignments: bool,
+     /// Qualified descriptor classes that are ordinary storage in annotation-only dataclass fields.
+     pub dataclass_descriptor_field_classes: Box<[String]>,
+     /// The resolved Python environment. Queries must use this instead of resolving the environment
+@@ -85,6 +90,7 @@ impl ProgramSettings {
+             python_platform: PythonPlatform::default(),
+             search_paths: SearchPaths::empty(vendored),
+             python_environment: Ok(None),
++            sqlalchemy_mapped_column_assignments: false,
+             dataclass_descriptor_field_classes: Box::default(),
+         }
+     }
+diff --git a/crates/ty_python_semantic/src/db.rs b/crates/ty_python_semantic/src/db.rs
+index 90a1e5f050cbaa9bf12cdab24db8d6a10a5c0361..d85c66c0ed7b5f420f184db5f44666a0691dd82c 100644
+--- a/crates/ty_python_semantic/src/db.rs
++++ b/crates/ty_python_semantic/src/db.rs
+@@ -333,6 +333,7 @@ pub(crate) mod tests {
+
+             let program_settings = ProgramSettings {
+                 python_environment: Ok(None),
++                sqlalchemy_mapped_column_assignments: false,
+                 dataclass_descriptor_field_classes: Box::default(),
+                 python_version: PythonVersionWithSource {
+                     version: self.python_version,
+diff --git a/crates/ty_python_semantic/src/types/infer/builder.rs b/crates/ty_python_semantic/src/types/infer/builder.rs
+index 9afc5887ba4eccfd0c9d98695bf0e0d847299395..0a6428f52553327deaa50b668dff1d1a82fc8da6 100644
+--- a/crates/ty_python_semantic/src/types/infer/builder.rs
++++ b/crates/ty_python_semantic/src/types/infer/builder.rs
+@@ -121,6 +121,7 @@ use crate::types::member::{class_body_declaration_from_bases, inherited_class_bo
+ use crate::types::narrow::NarrowingEvaluatorExtension;
+ use crate::types::narrow::pattern_success_types;
+ use crate::types::newtype::NewType;
++use crate::types::plugins;
+ use crate::types::set_theoretic::RecursivelyDefined;
+ use crate::types::signatures::{
+     CallableSignature, ReturnCallableTypeVarScope, lexical_return_type,
+@@ -2175,6 +2176,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
+             && target_ty.is_fully_static(db, env)
+             && !self.is_in_dataclass_like_class_body()
+             && !value_ty.is_pure_redundant_with(db, env, target_ty)
++            && !plugins::is_sqlalchemy_mapped_column_assignment(
++                db,
++                env,
++                self.index,
++                self.scope(),
++                definition,
++                target_ty,
++                value_ty,
++            )
+         {
+             report_unsound_assignment(
+                 &self.context,
+diff --git a/crates/ty_python_semantic/src/types/plugins.rs b/crates/ty_python_semantic/src/types/plugins.rs
+index 7f73b2579fe540f7fb6e448fbcdc2807fd2cee8c..761c45775ff9b8569957f3d9d2a26292fa2bf79f 100644
+--- a/crates/ty_python_semantic/src/types/plugins.rs
++++ b/crates/ty_python_semantic/src/types/plugins.rs
+@@ -1,8 +1,11 @@
+ use crate::types::class::{Field, FieldKind};
+ use crate::{Db, ProgramEnvironment};
+-use ty_python_core::definition::DefinitionKind;
++use ty_python_core::SemanticIndex;
++use ty_python_core::definition::{Definition, DefinitionKind};
++use ty_python_core::scope::{ScopeId, ScopeKind};
+
+-use super::{ClassBase, Type};
++use super::infer::nearest_enclosing_class;
++use super::{ClassBase, ClassLiteral, DynamicType, Type};
+
+ /// A matching annotation-only field stores the descriptor object on the instance.
+ pub(super) fn is_dataclass_descriptor_storage<'db>(
+@@ -44,3 +47,52 @@ pub(super) fn is_dataclass_descriptor_storage<'db>(
+         })
+     })
+ }
++
++/// SQLAlchemy replaces a mapped-column initializer during declarative class mapping.
++pub(super) fn is_sqlalchemy_mapped_column_assignment<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    index: &SemanticIndex<'db>,
++    scope: ScopeId<'db>,
++    definition: Definition<'db>,
++    target: Type<'db>,
++    value: Type<'db>,
++) -> bool {
++    if !env.program(db).sqlalchemy_mapped_column_assignments(db)
++        || !matches!(definition.kind(db), DefinitionKind::AnnotatedAssignment(_))
++        || index.scope(scope.file_scope_id(db)).kind() != ScopeKind::Class
++    {
++        return false;
++    }
++
++    let Some((column, specialization)) = value.class_specialization(db, env) else {
++        return false;
++    };
++    if column.name(db).as_str() != "MappedColumn"
++        || specialization.types(db) != [Type::Dynamic(DynamicType::Any)]
++        || ClassLiteral::from(column).qualified_name(db).to_string()
++            != "sqlalchemy.orm.properties.MappedColumn"
++        || !target.nominal_class(db, env).is_some_and(|target| {
++            target.name(db).as_str() == "Mapped"
++                && target.qualified_name(db).to_string() == "sqlalchemy.orm.base.Mapped"
++        })
++    {
++        return false;
++    }
++
++    nearest_enclosing_class(db, index, scope).is_some_and(|owner| {
++        owner.default_specialization(db).iter_mro(db).any(|base| {
++            let ClassBase::Class(base) = base else {
++                return false;
++            };
++            matches!(
++                base.name(db).as_str(),
++                "DeclarativeBase" | "DeclarativeBaseNoMeta"
++            ) && matches!(
++                base.qualified_name(db).to_string().as_str(),
++                "sqlalchemy.orm.decl_api.DeclarativeBase"
++                    | "sqlalchemy.orm.decl_api.DeclarativeBaseNoMeta"
++            )
++        })
++    })
++}
+diff --git a/crates/ty_test/src/lib.rs b/crates/ty_test/src/lib.rs
+index 1dbdfccaa5f536a742533480b4af4acac04fd480..078355b0604e23299ffad32039d396c09b3c766b 100644
+--- a/crates/ty_test/src/lib.rs
++++ b/crates/ty_test/src/lib.rs
+@@ -275,6 +275,7 @@ fn run_test(
+
+     let settings = ProgramSettings {
+         python_environment: Ok(python_environment),
++        sqlalchemy_mapped_column_assignments: false,
+         dataclass_descriptor_field_classes: Box::default(),
+         python_version: PythonVersionWithSource {
+             version: python_version,
+diff --git a/ty.schema.json b/ty.schema.json
+index 52304fe62c1c657012503f86c54ed36e1a00aa1e..1c6c0cd7e6377357cf9858033517d441baa01fa6 100644
+--- a/ty.schema.json
++++ b/ty.schema.json
+@@ -426,6 +426,13 @@
+           "items": {
+             "$ref": "#/definitions/PluginRule"
+           }
++        },
++        "sqlalchemy-mapped-column-assignments": {
++          "description": "Accept SQLAlchemy mapped column initializers in declarative class bodies.",
++          "type": [
++            "boolean",
++            "null"
++          ]
+         }
+       },
+       "additionalProperties": false

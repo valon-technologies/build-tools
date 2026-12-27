@@ -1,0 +1,582 @@
+diff --git a/crates/ty/docs/configuration.md b/crates/ty/docs/configuration.md
+index 4628feac10..cca3ca29e2 100644
+--- a/crates/ty/docs/configuration.md
++++ b/crates/ty/docs/configuration.md
+@@ -1113,6 +1113,46 @@ Defaults to `false`.
+
+ ---
+
++## `plugins`
++
++### `rules`
++
++Type modeling rules to enable for the project.
++
++**Default value**: `[]`
++
++**Type**: `list[PluginRule]`
++
++**Example usage**:
++
++=== "pyproject.toml"
++
++    ```toml
++    [[tool.ty.plugins.rules]]
++    name = "sqlalchemy-dataclass-descriptor-fields"
++    action = "skip-descriptor-get"
++
++    [tool.ty.plugins.rules.match]
++    owner-kind = "dataclass"
++    declared-only = true
++    attribute-type-subclass-of = ["sqlalchemy.orm.attributes.InstrumentedAttribute"]
++    ```
++
++=== "ty.toml"
++
++    ```toml
++    [[plugins.rules]]
++    name = "sqlalchemy-dataclass-descriptor-fields"
++    action = "skip-descriptor-get"
++
++    [plugins.rules.match]
++    owner-kind = "dataclass"
++    declared-only = true
++    attribute-type-subclass-of = ["sqlalchemy.orm.attributes.InstrumentedAttribute"]
++    ```
++
++---
++
+ ## `project-manager`
+
+ ### `project`
+diff --git a/crates/ty/tests/cli/config_option.rs b/crates/ty/tests/cli/config_option.rs
+index 14bfb15e9b..9adad132d5 100644
+--- a/crates/ty/tests/cli/config_option.rs
++++ b/crates/ty/tests/cli/config_option.rs
+@@ -206,3 +206,80 @@ fn invalid_configuration_file() -> anyhow::Result<()> {
+
+     Ok(())
+ }
++
++#[test]
++fn dataclass_descriptor_plugin_models_annotation_only_fields() -> anyhow::Result<()> {
++    let case = CliTest::with_files([
++        (
++            "descriptors.py",
++            r"
++            class Column:
++                def __get__(self, instance: object, owner: type) -> int:
++                    return 1
++
++                def __set__(self, instance: object, value: int) -> None:
++                    pass
++
++            class DerivedColumn(Column):
++                pass
++            ",
++        ),
++        (
++            "test.py",
++            r"
++            from dataclasses import dataclass
++            from typing import assert_type
++
++            from descriptors import Column, DerivedColumn as Alias
++
++            @dataclass
++            class Columns:
++                bare: Alias
++                bound: Column = Column()
++
++            @dataclass
++            class MoreColumns(Columns):
++                pass
++
++            class Model:
++                column: Column = Column()
++
++            columns = MoreColumns(bare=Alias())
++            assert_type(columns.bare, Alias)
++            assert_type(columns.bound, int)
++            assert_type(Model().column, int)
++            ",
++        ),
++    ])?;
++
++    let output = case.command().arg("--output-format=concise").output()?;
++    let diagnostics = std::str::from_utf8(&output.stdout)?;
++    assert_eq!(output.status.code(), Some(1), "{output:?}");
++    assert!(
++        diagnostics.contains("invalid-argument-type"),
++        "{diagnostics}"
++    );
++    assert!(
++        diagnostics.contains("type-assertion-failure"),
++        "{diagnostics}"
++    );
++
++    case.write_file(
++        "pyproject.toml",
++        r#"
++        [[tool.ty.plugins.rules]]
++        name = "dataclass-column-fields"
++        action = "skip-descriptor-get"
++
++        [tool.ty.plugins.rules.match]
++        owner-kind = "dataclass"
++        declared-only = true
++        attribute-type-subclass-of = ["descriptors.Column"]
++        "#,
++    )?;
++
++    let output = case.command().output()?;
++    assert!(output.status.success(), "{output:?}");
++
++    Ok(())
++}
+diff --git a/crates/ty_project/src/metadata/options.rs b/crates/ty_project/src/metadata/options.rs
+index fc12002b12..0ff5361d9c 100644
+--- a/crates/ty_project/src/metadata/options.rs
++++ b/crates/ty_project/src/metadata/options.rs
+@@ -126,6 +126,11 @@ pub struct Options {
+     #[option_group]
+     pub analysis: Option<AnalysisOptions>,
+
++    /// Opt-in type modeling rules compiled into this build of ty.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[option_group]
++    pub plugins: Option<PluginsOptions>,
++
+     /// Override configurations for specific file patterns.
+     ///
+     /// Each override specifies include/exclude patterns and rule configurations
+@@ -136,6 +141,106 @@ pub struct Options {
+     pub overrides: Option<OverridesOptions>,
+ }
+
++#[derive(
++    Debug,
++    Default,
++    Clone,
++    PartialEq,
++    Eq,
++    Combine,
++    Serialize,
++    Deserialize,
++    OptionsMetadata,
++    get_size2::GetSize,
++)]
++#[serde(rename_all = "kebab-case", deny_unknown_fields)]
++#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
++pub struct PluginsOptions {
++    /// Type modeling rules to enable for the project.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[option(
++        default = "[]",
++        value_type = "list[PluginRule]",
++        example = r#"
++            [[tool.ty.plugins.rules]]
++            name = "sqlalchemy-dataclass-descriptor-fields"
++            action = "skip-descriptor-get"
++
++            [tool.ty.plugins.rules.match]
++            owner-kind = "dataclass"
++            declared-only = true
++            attribute-type-subclass-of = ["sqlalchemy.orm.attributes.InstrumentedAttribute"]
++        "#
++    )]
++    rules: Option<Vec<PluginRule>>,
++}
++
++impl PluginsOptions {
++    fn dataclass_descriptor_field_classes(&self) -> Box<[String]> {
++        let mut classes = Vec::new();
++        for rule in self.rules.iter().flatten() {
++            match (rule.action, rule.matcher.owner_kind) {
++                (PluginAction::SkipDescriptorGet, PluginOwnerKind::Dataclass) => {
++                    classes.extend(rule.matcher.attribute_type_subclass_of.iter().cloned());
++                }
++            }
++        }
++        classes.sort_unstable();
++        classes.dedup();
++        classes.into_boxed_slice()
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
++#[serde(rename_all = "kebab-case", deny_unknown_fields)]
++#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
++struct PluginRule {
++    /// A label identifying this rule in project configuration.
++    name: String,
++    action: PluginAction,
++    #[serde(rename = "match")]
++    matcher: PluginMatcher,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
++#[serde(rename_all = "kebab-case")]
++#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
++enum PluginAction {
++    /// Treat a descriptor-typed dataclass field without a class binding as instance storage.
++    SkipDescriptorGet,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
++#[serde(rename_all = "kebab-case", deny_unknown_fields)]
++#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
++struct PluginMatcher {
++    owner_kind: PluginOwnerKind,
++    /// Must be true. The matcher requires a field annotation without a class binding.
++    #[serde(deserialize_with = "deserialize_declared_only")]
++    #[cfg_attr(feature = "schemars", schemars(extend("const" = true)))]
++    declared_only: bool,
++    /// Fully qualified base classes, including the module in which each class is defined.
++    attribute_type_subclass_of: Vec<String>,
++}
++
++fn deserialize_declared_only<'de, D: serde::Deserializer<'de>>(
++    deserializer: D,
++) -> Result<bool, D::Error> {
++    if bool::deserialize(deserializer)? {
++        Ok(true)
++    } else {
++        Err(serde::de::Error::custom("declared-only must be true"))
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, get_size2::GetSize)]
++#[serde(rename_all = "kebab-case")]
++#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
++enum PluginOwnerKind {
++    /// A class decorated with the standard library's `@dataclass`.
++    Dataclass,
++}
++
+ impl Options {
+     /// Translates an explicit uv mode into ty configuration overrides.
+     pub fn from_uv_mode(mode: Option<RangedValue<UseUv>>) -> Self {
+@@ -393,6 +498,10 @@ impl Options {
+                 python_version,
+                 python_platform,
+                 search_paths,
++                dataclass_descriptor_field_classes: self.plugins.as_ref().map_or_else(
++                    Box::default,
++                    PluginsOptions::dataclass_descriptor_field_classes,
++                ),
+                 python_environment: match python_environment_error {
+                     Some(error) => Err(error),
+                     None => Ok(python_environment),
+diff --git a/crates/ty_python_core/src/db.rs b/crates/ty_python_core/src/db.rs
+index 64d55c29ad..8e42aafa25 100644
+--- a/crates/ty_python_core/src/db.rs
++++ b/crates/ty_python_core/src/db.rs
+@@ -168,6 +168,7 @@ pub(crate) mod tests {
+
+             let program_settings = ProgramSettings {
+                 python_environment: Ok(None),
++                dataclass_descriptor_field_classes: Box::default(),
+                 python_version: PythonVersionWithSource {
+                     version: self.python_version,
+                     source: PythonVersionSource::default(),
+diff --git a/crates/ty_python_core/src/program.rs b/crates/ty_python_core/src/program.rs
+index 2c8e79d0df..ca9d39ef52 100644
+--- a/crates/ty_python_core/src/program.rs
++++ b/crates/ty_python_core/src/program.rs
+@@ -21,6 +21,9 @@ pub struct Program<'db> {
+
+     #[returns(copy)]
+     pub resolver_environment: ResolverEnvironment<'db>,
++
++    #[returns(ref)]
++    pub dataclass_descriptor_field_classes: Box<[String]>,
+ }
+
+ impl get_size2::GetSize for Program<'_> {}
+@@ -33,11 +36,17 @@ impl<'db> Program<'db> {
+             python_platform,
+             search_paths,
+             python_environment: _,
++            dataclass_descriptor_field_classes,
+         } = settings;
+
+         let resolver_environment =
+             ResolverEnvironment::new(db, python_version.version, search_paths);
+-        Program::new(db, python_platform, resolver_environment)
++        Program::new(
++            db,
++            python_platform,
++            resolver_environment,
++            dataclass_descriptor_field_classes,
++        )
+     }
+
+     pub fn python_version(self, db: &'db dyn Db) -> PythonVersion {
+@@ -62,6 +71,8 @@ pub struct ProgramSettings {
+     pub python_version: PythonVersionWithSource,
+     pub python_platform: PythonPlatform,
+     pub search_paths: SearchPaths,
++    /// Qualified descriptor classes that are ordinary storage in annotation-only dataclass fields.
++    pub dataclass_descriptor_field_classes: Box<[String]>,
+     /// The resolved Python environment. Queries must use this instead of resolving the environment
+     /// again, so that changes invalidate their cached results.
+     pub python_environment: Result<Option<PythonEnvironment>, PythonEnvironmentError>,
+@@ -74,6 +85,7 @@ impl ProgramSettings {
+             python_platform: PythonPlatform::default(),
+             search_paths: SearchPaths::empty(vendored),
+             python_environment: Ok(None),
++            dataclass_descriptor_field_classes: Box::default(),
+         }
+     }
+
+diff --git a/crates/ty_python_semantic/src/db.rs b/crates/ty_python_semantic/src/db.rs
+index 1fe2dea06b..90a1e5f050 100644
+--- a/crates/ty_python_semantic/src/db.rs
++++ b/crates/ty_python_semantic/src/db.rs
+@@ -333,6 +333,7 @@ pub(crate) mod tests {
+
+             let program_settings = ProgramSettings {
+                 python_environment: Ok(None),
++                dataclass_descriptor_field_classes: Box::default(),
+                 python_version: PythonVersionWithSource {
+                     version: self.python_version,
+                     source: PythonVersionSource::default(),
+diff --git a/crates/ty_python_semantic/src/types.rs b/crates/ty_python_semantic/src/types.rs
+index 6435c9c0e4..078f20fef7 100644
+--- a/crates/ty_python_semantic/src/types.rs
++++ b/crates/ty_python_semantic/src/types.rs
+@@ -172,6 +172,7 @@ mod mro;
+ pub(crate) mod narrow;
+ mod newtype;
+ mod overrides;
++mod plugins;
+ mod protocol_class;
+ mod recursive;
+ pub(crate) use recursive::RecursiveMapping;
+diff --git a/crates/ty_python_semantic/src/types/class/static_literal.rs b/crates/ty_python_semantic/src/types/class/static_literal.rs
+index 3dc16d4a0f..fa49687dcb 100644
+--- a/crates/ty_python_semantic/src/types/class/static_literal.rs
++++ b/crates/ty_python_semantic/src/types/class/static_literal.rs
+@@ -50,6 +50,7 @@ use crate::{
+         known_instance::DeprecatedInstance,
+         member::{Member, class_member, class_member_with_symbol},
+         mro::{Mro, MroIterator},
++        plugins,
+         signatures::CallableSignature,
+         tuple::{FixedLengthTuple, Tuple},
+         typed_dict::{TypedDictField, TypedDictParams, TypedDictType},
+@@ -1902,6 +1903,30 @@ impl<'db> StaticClassLiteral<'db> {
+             return Member::definitely_declared(value_ty);
+         }
+
++        if !env
++            .program(db)
++            .dataclass_descriptor_field_classes(db)
++            .is_empty()
++            && let Some(CodeGeneratorKind::DataclassLike(None)) = code_generator
++            && let Some(symbol) = symbol
++            && let Some(ty) = member.ignore_possibly_undefined()
++            && let Some(field) = self
++                .own_fields(db, specialization, CodeGeneratorKind::DataclassLike(None))
++                .get(name)
++            && plugins::is_dataclass_descriptor_storage(db, env, field, ty)
++            && place_from_bindings(
++                db,
++                env,
++                use_def_map(db, sources.scope).end_of_scope_symbol_bindings(symbol),
++            )
++            .place
++            .is_undefined()
++        {
++            // An annotation-only field leaves the class namespace empty. Continue looking for
++            // inherited class members and let ordinary instance lookup find the field.
++            return sources.implicit_attribute(db, name, MethodDecorator::ClassMethod);
++        }
++
+         member
+     }
+
+@@ -2141,6 +2166,8 @@ impl<'db> StaticClassLiteral<'db> {
+                     definedness: Definedness::AlwaysDefined,
+                     ..
+                 }) = dunder_set.place
++                    && (field_policy != CodeGeneratorKind::DataclassLike(None)
++                        || !plugins::is_dataclass_descriptor_storage(db, env, field, field_ty))
+                 {
+                     // The descriptor handling below is guarded by this not-dynamic check, because
+                     // dynamic types like `Any` are valid (data) descriptors: since they have all
+diff --git a/crates/ty_python_semantic/src/types/plugins.rs b/crates/ty_python_semantic/src/types/plugins.rs
+new file mode 100644
+index 0000000000..7f73b2579f
+--- /dev/null
++++ b/crates/ty_python_semantic/src/types/plugins.rs
+@@ -0,0 +1,46 @@
++use crate::types::class::{Field, FieldKind};
++use crate::{Db, ProgramEnvironment};
++use ty_python_core::definition::DefinitionKind;
++
++use super::{ClassBase, Type};
++
++/// A matching annotation-only field stores the descriptor object on the instance.
++pub(super) fn is_dataclass_descriptor_storage<'db>(
++    db: &'db dyn Db,
++    env: &ProgramEnvironment<'db>,
++    field: &Field<'db>,
++    ty: Type<'db>,
++) -> bool {
++    let classes = env.program(db).dataclass_descriptor_field_classes(db);
++    if classes.is_empty()
++        || !matches!(
++            field.kind,
++            FieldKind::Dataclass {
++                default_ty: None,
++                init_only: false,
++                ..
++            }
++        )
++        || !field.first_declaration.is_some_and(|definition| {
++            matches!(
++                definition.kind(db),
++                DefinitionKind::AnnotatedAssignment(annotation) if !annotation.has_value()
++            )
++        })
++    {
++        return false;
++    }
++
++    ty.nominal_class(db, env).is_some_and(|class| {
++        class.iter_mro(db).any(|base| {
++            let ClassBase::Class(base) = base else {
++                return false;
++            };
++            classes.iter().any(|target| {
++                target.rsplit_once('.').is_some_and(|(_, name)| {
++                    base.name(db).as_str() == name && base.qualified_name(db).to_string() == *target
++                })
++            })
++        })
++    })
++}
+diff --git a/crates/ty_test/src/lib.rs b/crates/ty_test/src/lib.rs
+index fedaaa96ce..1dbdfccaa5 100644
+--- a/crates/ty_test/src/lib.rs
++++ b/crates/ty_test/src/lib.rs
+@@ -275,6 +275,7 @@ fn run_test(
+
+     let settings = ProgramSettings {
+         python_environment: Ok(python_environment),
++        dataclass_descriptor_field_classes: Box::default(),
+         python_version: PythonVersionWithSource {
+             version: python_version,
+             source: PythonVersionSource::Cli,
+diff --git a/ty.schema.json b/ty.schema.json
+index 1f61c078f9..52304fe62c 100644
+--- a/ty.schema.json
++++ b/ty.schema.json
+@@ -46,6 +46,17 @@
+         }
+       ]
+     },
++    "plugins": {
++      "description": "Opt-in type modeling rules compiled into this build of ty.",
++      "anyOf": [
++        {
++          "$ref": "#/definitions/PluginsOptions"
++        },
++        {
++          "type": "null"
++        }
++      ]
++    },
+     "project-manager": {
+       "description": "Configures the project manager ty uses.",
+       "anyOf": [
+@@ -338,6 +349,87 @@
+         "$ref": "#/definitions/OverrideOptions"
+       }
+     },
++    "PluginAction": {
++      "oneOf": [
++        {
++          "description": "Treat a descriptor-typed dataclass field without a class binding as instance storage.",
++          "type": "string",
++          "const": "skip-descriptor-get"
++        }
++      ]
++    },
++    "PluginMatcher": {
++      "type": "object",
++      "properties": {
++        "attribute-type-subclass-of": {
++          "description": "Fully qualified base classes, including the module in which each class is defined.",
++          "type": "array",
++          "items": {
++            "type": "string"
++          }
++        },
++        "declared-only": {
++          "description": "Must be true. The matcher requires a field annotation without a class binding.",
++          "type": "boolean",
++          "const": true
++        },
++        "owner-kind": {
++          "$ref": "#/definitions/PluginOwnerKind"
++        }
++      },
++      "additionalProperties": false,
++      "required": [
++        "owner-kind",
++        "declared-only",
++        "attribute-type-subclass-of"
++      ]
++    },
++    "PluginOwnerKind": {
++      "oneOf": [
++        {
++          "description": "A class decorated with the standard library's `@dataclass`.",
++          "type": "string",
++          "const": "dataclass"
++        }
++      ]
++    },
++    "PluginRule": {
++      "type": "object",
++      "properties": {
++        "action": {
++          "$ref": "#/definitions/PluginAction"
++        },
++        "match": {
++          "$ref": "#/definitions/PluginMatcher"
++        },
++        "name": {
++          "description": "A label identifying this rule in project configuration.",
++          "type": "string"
++        }
++      },
++      "additionalProperties": false,
++      "required": [
++        "name",
++        "action",
++        "match"
++      ]
++    },
++    "PluginsOptions": {
++      "type": "object",
++      "properties": {
++        "rules": {
++          "description": "Type modeling rules to enable for the project.",
++          "type": [
++            "array",
++            "null"
++          ],
++          "items": {
++            "$ref": "#/definitions/PluginRule"
++          }
++        }
++      },
++      "additionalProperties": false
++    },
+     "ProjectManager": {
+       "oneOf": [
+         {
