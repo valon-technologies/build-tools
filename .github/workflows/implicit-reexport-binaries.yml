@@ -1,0 +1,128 @@
+name: Build implicit-reexport distributions
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - implicit-reexport/**
+      - .github/workflows/implicit-reexport-binaries.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2014"
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2014"
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            manylinux: "off"
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            manylinux: "off"
+    env:
+      RUST_VERSION: 1.100.0
+      TARGET: ${{ matrix.target }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      env:
+        GIT_DEFAULT_HASH: sha256
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+
+      - name: Run Rust tests
+        shell: bash
+        working-directory: implicit-reexport
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo +"$RUST_VERSION" test --locked
+
+      - name: Set build path remapping
+        shell: bash
+        run: |
+          printf 'RUSTFLAGS=%s\n' "--remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$RUNNER_TEMP=/build --remap-path-prefix=$HOME=/build-home" >> "$GITHUB_ENV"
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
+        with:
+          working-directory: implicit-reexport
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          maturin-version: v1.15.0
+          rust-toolchain: ${{ env.RUST_VERSION }}
+          args: --release --locked --strip --out dist
+
+      - name: Install and smoke-test the wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=(implicit-reexport/dist/*.whl)
+          if [[ "${#wheel[@]}" != 1 || ! -f "${wheel[0]}" ]]; then
+            printf '%s\n' 'Expected one release wheel.' >&2
+            exit 1
+          fi
+
+          venv="$RUNNER_TEMP/implicit-reexport-venv"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install --no-deps --no-index "${wheel[0]}"
+          binary="$venv/bin/implicit-reexport"
+          "$binary" --version
+
+          fixture="$RUNNER_TEMP/reexport-smoke"
+          mkdir -p "$fixture"
+          printf '%s\n' 'class Item: ...' > "$fixture/models.py"
+          printf '%s\n' 'from models import Item' > "$fixture/api.py"
+          printf '%s\n' 'from api import Item' > "$fixture/consumer.py"
+
+          status=0
+          "$binary" check --project "$fixture" > "$fixture/check.log" 2>&1 || status=$?
+          if [[ "$status" != 1 ]] || ! grep -qF 'Item' "$fixture/check.log"; then
+            cat "$fixture/check.log" >&2
+            printf 'Expected an implicit re-export diagnostic, got exit %s\n' "$status" >&2
+            exit 1
+          fi
+
+          printf '%s\n' '__all__ = ["Item"]' >> "$fixture/api.py"
+          "$binary" check --project "$fixture"
+
+      - name: Package the installed binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary_dir="$RUNNER_TEMP/implicit-reexport-venv/bin"
+          for prefix in "$GITHUB_WORKSPACE" "$RUNNER_TEMP"; do
+            if LC_ALL=C grep -aqF -- "$prefix" "$binary_dir/implicit-reexport"; then
+              printf '%s\n' 'Binary contains a local build path.' >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p dist
+          archive="dist/implicit-reexport-$TARGET.tar.gz"
+          tar -czf "$archive" -C "$binary_dir" implicit-reexport
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: implicit-reexport-${{ matrix.target }}
+          path: |
+            implicit-reexport/dist/*.whl
+            dist/implicit-reexport-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
