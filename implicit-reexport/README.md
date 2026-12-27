@@ -1,29 +1,30 @@
 # Implicit re-export checker
 
-`implicit-reexport` checks named `from module import name` imports in project
-Python files. It reports a name whose provider imported it without exporting it
-explicitly. Import from the defining module, or make the re-export intentional
-using `__all__` or a redundant alias such as `from origin import Name as Name`.
+Run the checker from your project root. Configuration is optional.
 
 ```sh
 implicit-reexport check --project .
 ```
 
-Use `--format json` for structured diagnostics, or pass individual files or
+The checker looks at named `from module import name` imports in project Python
+files. It flags a name that the supplying module imported without making it
+part of its public API. Import from the module that defines the name, or make
+the re-export explicit.
+
+Use `--format json` for structured diagnostics. You can also pass files or
 directories after the options. Exit codes are 0 for a clean check, 1 for
-diagnostics, and 2 for usage, configuration, or filesystem errors.
+findings, and 2 for usage, configuration, or filesystem errors.
 
-The check uses Astral's module resolver and Python binding index. It accepts
-direct package submodules and respects wildcard imports in the provider. It
-checks named imports from project `.py` modules. Providers with a computed
-`__all__` are treated conservatively.
+## A small project
 
-## Examples
-
-### Incidental import
-
-`service.py` imports `Record` for its own use. Importing it through
-`pkg.service` produces an `implicit-reexport` diagnostic in `app.py`.
+```text
+.
+├── app.py
+└── pkg/
+    ├── __init__.py
+    ├── models.py
+    └── service.py
+```
 
 ```python
 # pkg/models.py
@@ -37,11 +38,12 @@ from .models import Record
 
 ```python
 # app.py
-from pkg.service import Record
+from pkg.service import Record  # flagged
 ```
 
-Importing from the defining module is allowed. A real submodule can also
-be imported from its parent package.
+`app.py` is the **consumer**. `pkg/service.py` is the **provider**. It imports
+`Record` for its own use. The following imports are allowed because one names
+the defining module and the other names a real submodule.
 
 ```python
 # app.py
@@ -49,18 +51,15 @@ from pkg.models import Record
 from pkg import models
 ```
 
-### Explicit re-exports
+### Make an export explicit
 
-When `pkg.service` is supposed to provide `Record`, a redundant alias marks
-the export as intentional. With this provider, `from pkg.service import Record`
-is allowed.
+If `pkg.service` is meant to provide `Record`, either version below makes
+`from pkg.service import Record` valid.
 
 ```python
 # pkg/service.py
 from .models import Record as Record
 ```
-
-A literal `__all__` list or tuple also marks an intentional export.
 
 ```python
 # pkg/service.py
@@ -69,15 +68,15 @@ from .models import Record
 __all__ = ["Record"]
 ```
 
-An alias with a different name still requires an explicit export. In this
-example, `from pkg.service import PublicRecord` is flagged.
+A renamed import stays private until you export it. In this example,
+`from pkg.service import PublicRecord` is flagged.
 
 ```python
 # pkg/service.py
 from .models import Record as PublicRecord
 ```
 
-Listing the **exported** name in `__all__` makes that import valid.
+List the name that consumers actually import to make it public.
 
 ```python
 # pkg/service.py
@@ -86,26 +85,23 @@ from .models import Record as PublicRecord
 __all__ = ["PublicRecord"]
 ```
 
-A name defined in the provider is available directly. Names brought into a
-provider by a wildcard import count as re-exports.
+The checker accepts locally defined names, wildcard exports, and names listed
+in a literal `__all__` list or tuple. It treats computed `__all__` values
+conservatively.
 
-### Provider exemptions
+## Choose where the rule applies
 
-To allow legacy consumers to keep importing `Record` through `pkg.service`,
-exclude the provider in `pyproject.toml`.
+Path patterns are relative to the project root. Both pairs of settings are
+optional and work independently.
 
-```toml
-[tool.implicit-reexport]
-provider-exclude = ["pkg/service.py"]
-```
+| Settings | What they match in the example above | Default |
+| --- | --- | --- |
+| `include` and `exclude` | The file containing the import, `app.py` | Scan project Python files |
+| `provider-include` and `provider-exclude` | The file supplying the name, `pkg/service.py` | Check all first-party providers |
 
-This allows `from pkg.service import Record` from any checked file.
-Imports inside `pkg/service.py` still follow the policy of their own providers.
-
-## Where the policy lives
-
-With mypy, the import and export logic runs during type checking.
-`no_implicit_reexport` in `mypy.ini` controls the policy by provider module.
+Mypy already has both concepts. Its file selection controls where analysis
+starts, and its `no_implicit_reexport` settings control which modules must
+export names explicitly. If you used this mypy policy:
 
 ```ini
 [mypy-pkg.*]
@@ -115,37 +111,87 @@ no_implicit_reexport = True
 no_implicit_reexport = False
 ```
 
-In the standalone checker, [the Rust check](src/check.rs) uses Astral's
-module resolver and binding index to inspect the provider.
-[The configuration loader](src/config.rs) reads the source and provider path
-patterns from the project's TOML. This checker covers named `from` imports.
-Mypy can also check qualified access such as `pkg.service.Record`.
-
-## Configuration
-
-In `pyproject.toml`:
+Use these provider paths in `pyproject.toml`.
 
 ```toml
 [tool.implicit-reexport]
-include = ["src/**/*.py", "tests/**/*.py"]
-exclude = ["src/generated/**"]
-provider-include = ["src/**"]
-provider-exclude = ["src/legacy/**"]
-import-roots = ["src", "."]
-python-version = "3.12"
+provider-include = ["pkg/**"]
+provider-exclude = ["pkg/service.py"]
 ```
 
-The include and exclude patterns select consumers. The provider patterns
-select modules that supply names, so a consumer inside an exempt provider
-directory can still be checked when it imports from a strict provider.
-Paths and patterns are relative to the project root. The default scans
-`.py` files and checks all first-party providers. By default, module
-resolution uses the project root and a conventional `src` root when present.
-Set `extra-paths` to include custom stub search paths.
+Leave `include` unset so the checker still scans `app.py`. The exception
+follows `pkg/service.py` wherever it's imported. Imports **inside**
+`pkg/service.py` still follow the policy of whichever module supplies each
+name.
 
-A standalone `implicit-reexport.toml` uses the same keys at the top level
-without the `[tool.implicit-reexport]` header. Use `--config` to select a
-different configuration file.
+### Check most of a directory with several provider exemptions
+
+```text
+.
+├── pyproject.toml
+├── app/
+│   ├── __init__.py
+│   ├── models.py
+│   ├── service.py
+│   ├── compat/
+│   │   └── exports.py
+│   ├── generated/
+│   │   └── exports.py
+│   └── legacy/
+│       ├── consumer.py
+│       └── exports.py
+└── tools/
+    └── report.py
+```
+
+Scan imports in both `app/` and `tools/`. Require explicit exports from
+providers in `app/`, with exceptions for three directories.
+
+```toml
+[tool.implicit-reexport]
+include = ["app/**/*.py", "tools/**/*.py"]
+provider-include = ["app/**"]
+provider-exclude = [
+    "app/compat/**",
+    "app/generated/**",
+    "app/legacy/**",
+]
+```
+
+Suppose `app/models.py` defines `Record`, and `app/service.py` and the three
+`exports.py` files each contain `from app.models import Record`. The checker
+reports the first import in `tools/report.py` and accepts the other three.
+
+```python
+# tools/report.py
+from app.service import Record as ServiceRecord  # flagged
+from app.compat.exports import Record as CompatRecord  # allowed
+from app.generated.exports import Record as GeneratedRecord  # allowed
+from app.legacy.exports import Record as LegacyRecord  # allowed
+```
+
+The checker also reports this import. The exception for `app/legacy/` applies
+when a file there **provides** a name. Here it **consumes** a name from the
+strict provider `app/service.py`.
+
+```python
+# app/legacy/consumer.py
+from app.service import Record  # flagged
+```
+
+### Optional settings
+
+- `python-version` defaults to `"3.12"`. Set it for a different target
+  version. Mypy's `python_version` is optional too and defaults to the
+  Python interpreter running mypy.
+- By default, module resolution looks in the project root and a conventional
+  `src/` root if present. Set `import-roots` to choose different roots, or
+  `extra-paths` for custom stub search paths.
+- A standalone `implicit-reexport.toml` uses the same keys at the top level.
+  Use `--config` to select a different file.
+
+This checker handles named `from` imports. Mypy can also check qualified
+attribute access such as `pkg.service.Record`.
 
 ## Build
 
